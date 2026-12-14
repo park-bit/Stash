@@ -718,6 +718,13 @@ pub fn track_row(
         if response.hovered() || more.hovered() {
             painter.rect_filled(rect, Rounding::same(6.0), p.surface);
         }
+        painter.line_segment(
+            [
+                Pos2::new(rect.left() + number_w + 6.0, rect.bottom()),
+                Pos2::new(rect.right(), rect.bottom()),
+            ],
+            Stroke::new(1.0_f32, theme::with_alpha(p.border, 70)),
+        );
         if let Some(n) = style.number {
             if style.current {
                 if style.playing {

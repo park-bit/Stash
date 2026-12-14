@@ -581,6 +581,9 @@ impl StashApp {
             self.audio_error_shown = false;
         }
         if self.player.track_finished() {
+            if snap.error.is_some() {
+                self.player.repeat = crate::model::Repeat::Off;
+            }
             self.player.next(true);
             self.record_play();
         }

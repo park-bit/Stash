@@ -56,6 +56,20 @@ impl StashApp {
         ui.add_space(14.0);
 
         if self.library.tracks.is_empty() {
+            if self.library.scanning {
+                components::empty_state(
+                    ui,
+                    p,
+                    Icon::Music,
+                    "Scanning your library",
+                    &format!(
+                        "Reading tags and artwork… {} files found so far.",
+                        self.library.scan_found
+                    ),
+                    None,
+                );
+                return;
+            }
             if components::empty_state(
                 ui,
                 p,

@@ -31,6 +31,21 @@ impl StashApp {
         }
 
         self.home_header(ui, p);
+        if self.library.scanning && self.library.tracks.is_empty() {
+            ui.add_space(8.0);
+            components::empty_state(
+                ui,
+                p,
+                Icon::Music,
+                "Scanning your library",
+                &format!(
+                    "Reading tags and artwork… {} files found so far.",
+                    self.library.scan_found
+                ),
+                None,
+            );
+            return;
+        }
         ui.add_space(18.0);
 
         egui::ScrollArea::vertical()
@@ -70,7 +85,7 @@ impl StashApp {
                 self.album_rail(
                     ui,
                     p,
-                    "Albums on repeat",
+                    "Albums in your library",
                     self.library.albums.iter().map(|a| a.id).take(14).collect(),
                     Some(LibraryTab::Albums),
                     "home-albums",

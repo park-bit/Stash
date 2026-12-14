@@ -231,34 +231,38 @@ pub fn spawn_scan(folders: Vec<PathBuf>, tx: Sender<ScanMsg>) {
         let mut tracks = Vec::with_capacity(total);
         let mut artworks: Vec<Artwork> = Vec::new();
         let mut art_hash: HashMap<u64, usize> = HashMap::new();
+        let mut folder_art: HashMap<PathBuf, Option<usize>> = HashMap::new();
 
         for (i, path) in paths.iter().enumerate() {
             let (mut track, art_bytes) = read_track(path);
             if let Some(bytes) = art_bytes {
                 if let Some((encoded, w, h, tint)) = decode_art(&bytes) {
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    encoded.hash(&mut hasher);
-                    let hash = hasher.finish();
-                    let idx = *art_hash.entry(hash).or_insert_with(|| {
-                        artworks.push(Artwork::new(encoded, w, h, tint));
-                        artworks.len() - 1
-                    });
-                    track.art = Some(idx);
+                    track.art = Some(register_art(
+                        &mut artworks,
+                        &mut art_hash,
+                        encoded,
+                        w,
+                        h,
+                        tint,
+                    ));
                 }
             }
             if track.art.is_none() {
-                if let Some(bytes) = folder_cover(path) {
-                    if let Some((encoded, w, h, tint)) = decode_art(&bytes) {
-                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                        encoded.hash(&mut hasher);
-                        let hash = hasher.finish();
-                        let idx = *art_hash.entry(hash).or_insert_with(|| {
-                            artworks.push(Artwork::new(encoded, w, h, tint));
-                            artworks.len() - 1
-                        });
-                        track.art = Some(idx);
+                let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                let cached = folder_art.get(&dir).copied();
+                let idx = match cached {
+                    Some(existing) => existing,
+                    None => {
+                        let idx = folder_cover(path).and_then(|bytes| decode_art(&bytes)).map(
+                            |(encoded, w, h, tint)| {
+                                register_art(&mut artworks, &mut art_hash, encoded, w, h, tint)
+                            },
+                        );
+                        folder_art.insert(dir, idx);
+                        idx
                     }
-                }
+                };
+                track.art = idx;
             }
             tracks.push(track);
             if i % 10 == 0 || i + 1 == total {
@@ -427,8 +431,27 @@ fn decode_art(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32, Color32)> {
     let tint = crate::model::dominant_color(rgba.as_raw());
     let mut encoded = Vec::new();
     let mut cursor = std::io::Cursor::new(&mut encoded);
-    thumb.write_to(&mut cursor, image::ImageFormat::Jpeg).ok()?;
+    image::DynamicImage::ImageRgb8(thumb.to_rgb8())
+        .write_to(&mut cursor, image::ImageFormat::Jpeg)
+        .ok()?;
     Some((encoded, w, h, tint))
+}
+
+fn register_art(
+    artworks: &mut Vec<Artwork>,
+    art_hash: &mut HashMap<u64, usize>,
+    encoded: Vec<u8>,
+    w: u32,
+    h: u32,
+    tint: Color32,
+) -> usize {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    encoded.hash(&mut hasher);
+    let hash = hasher.finish();
+    *art_hash.entry(hash).or_insert_with(|| {
+        artworks.push(Artwork::new(encoded, w, h, tint));
+        artworks.len() - 1
+    })
 }
 
 #[cfg(test)]
