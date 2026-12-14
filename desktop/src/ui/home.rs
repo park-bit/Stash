@@ -6,13 +6,13 @@ use eframe::egui::{
 
 use crate::app::{LibraryTab, Route, StashApp};
 use crate::icons::{self, Icon};
-use crate::theme::{self, body, display, display_bold, semibold, with_alpha, Palette};
+use crate::theme::{body, display, display_bold, semibold, with_alpha, Palette};
 
 use super::components::{self, RowStyle};
 
 impl StashApp {
     pub fn home_screen(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        if self.library.folders.is_empty() {
+        if self.library.folders.is_empty() && self.library.tracks.is_empty() {
             self.home_header(ui, p);
             ui.add_space(10.0);
             if components::empty_state(
@@ -20,7 +20,7 @@ impl StashApp {
                 p,
                 Icon::Folder,
                 "Bring your music",
-                "Point Stash at a folder of MP3, FLAC, M4A or WAV files. Everything stays on this PC.",
+                "Point Stash at a folder of MP3, FLAC, M4A or WAV files, or sign in to Spotify in Settings. Everything stays on this PC.",
                 Some("Add music folder"),
             ) {
                 self.add_folder();
@@ -139,6 +139,9 @@ impl StashApp {
                         p.cyan,
                     );
                 } else {
+                    if self.spotify.store.signed_in() {
+                        status_badge(ui, p, "Spotify", crate::model::Source::Spotify.color());
+                    }
                     status_badge(
                         ui,
                         p,
@@ -181,18 +184,10 @@ impl StashApp {
         components::gradient(
             painter,
             rect.shrink(1.0),
-            with_alpha(tint, if p.is_light { 70 } else { 165 }),
+            with_alpha(tint, if p.is_light { 34 } else { 74 }),
             p.surface,
         );
         components::round_mask(painter, rect, 20.0, p.bg);
-        let glow = painter.with_clip_rect(rect.shrink(2.0));
-        theme::radial_glow(
-            &glow,
-            Pos2::new(rect.right() - 150.0, rect.center().y),
-            240.0,
-            tint,
-            12,
-        );
         painter.rect_stroke(rect, Rounding::same(20.0), Stroke::new(1.0_f32, p.border));
 
         // Artwork collage.
@@ -497,8 +492,8 @@ impl StashApp {
             ),
             (
                 Icon::Shield,
-                "Local by design",
-                "No account, no analytics. Your files never leave this machine.",
+                "Yours to keep",
+                "Files stay on this PC. Spotify is a read-only mirror; extensions run sandboxed.",
             ),
         ];
         ui.horizontal(|ui| {

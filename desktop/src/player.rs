@@ -2,14 +2,14 @@
 //! shuffle, repeat and seek.
 
 use std::io::BufReader;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossbeam_channel::{unbounded, Sender};
 use rodio::{Decoder, OutputStream, Sink, Source};
 
-use crate::model::{Playable, Repeat};
+use crate::model::{Playable, Repeat, Source as TrackSource};
 
 #[derive(Clone, Default)]
 pub struct AudioSnapshot {
@@ -20,11 +20,16 @@ pub struct AudioSnapshot {
     pub finished: bool,
     pub volume: f32,
     pub error: Option<String>,
+    pub status: Option<String>,
 }
 
 enum Cmd {
     Load {
         path: PathBuf,
+        title: String,
+        artist: String,
+        source: TrackSource,
+        allow_ytdlp: bool,
         duration: f64,
         autoplay: bool,
     },
@@ -43,6 +48,7 @@ pub struct Player {
     pub current: Option<usize>,
     pub shuffle: bool,
     pub repeat: Repeat,
+    pub allow_ytdlp: bool,
 }
 
 impl Player {
@@ -63,6 +69,7 @@ impl Player {
             current: None,
             shuffle: false,
             repeat: Repeat::Off,
+            allow_ytdlp: false,
         }
     }
 
@@ -105,6 +112,10 @@ impl Player {
         if let Some(tx) = &self.tx {
             let _ = tx.send(Cmd::Load {
                 path: item.path,
+                title: item.title,
+                artist: item.artist,
+                source: item.source,
+                allow_ytdlp: self.allow_ytdlp,
                 duration: item.duration,
                 autoplay,
             });
@@ -283,11 +294,52 @@ fn audio_loop(rx: crossbeam_channel::Receiver<Cmd>, shared: Arc<Mutex<AudioSnaps
             Ok(cmd) => match cmd {
                 Cmd::Load {
                     path,
+                    title,
+                    artist,
+                    source,
+                    allow_ytdlp,
                     duration,
                     autoplay,
                 } => {
                     loaded = false;
                     sink = None;
+                    let path = if source == TrackSource::Spotify {
+                        if !allow_ytdlp {
+                            if let Ok(mut s) = shared.lock() {
+                                s.error = Some(
+                                    "Spotify playback is DRM-protected. Turn on yt-dlp in Settings → Playback, or open the track in Spotify."
+                                        .into(),
+                                );
+                                s.playing = false;
+                                s.loaded = true;
+                                s.finished = true;
+                            }
+                            continue;
+                        }
+                        if let Ok(mut s) = shared.lock() {
+                            s.status = Some("Resolving Spotify track…".into());
+                        }
+                        match resolve_spotify(&path, &title, &artist) {
+                            Ok(file) => {
+                                if let Ok(mut s) = shared.lock() {
+                                    s.status = None;
+                                }
+                                file
+                            }
+                            Err(e) => {
+                                if let Ok(mut s) = shared.lock() {
+                                    s.error = Some(e);
+                                    s.playing = false;
+                                    s.loaded = true;
+                                    s.finished = true;
+                                    s.status = None;
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        path
+                    };
                     let file = match std::fs::File::open(&path) {
                         Ok(f) => f,
                         Err(e) => {
@@ -312,9 +364,14 @@ fn audio_loop(rx: crossbeam_channel::Receiver<Cmd>, shared: Arc<Mutex<AudioSnaps
                             continue;
                         }
                     };
-                    let total = {
-                        let d = decoder.total_duration().map(|d| d.as_secs_f64());
-                        d.filter(|d| *d > 0.0).unwrap_or(duration)
+                    let total = if duration > 0.0 {
+                        duration
+                    } else {
+                        decoder
+                            .total_duration()
+                            .map(|d| d.as_secs_f64())
+                            .filter(|d| *d > 0.0)
+                            .unwrap_or(0.0)
                     };
                     let new_sink = match Sink::try_new(&handle) {
                         Ok(s) => s,
@@ -339,6 +396,7 @@ fn audio_loop(rx: crossbeam_channel::Receiver<Cmd>, shared: Arc<Mutex<AudioSnaps
                         s.loaded = true;
                         s.finished = false;
                         s.error = None;
+                        s.status = None;
                     }
                     sink = Some(new_sink);
                     loaded = true;
@@ -377,6 +435,7 @@ fn audio_loop(rx: crossbeam_channel::Receiver<Cmd>, shared: Arc<Mutex<AudioSnaps
                         s.position = 0.0;
                         s.duration = 0.0;
                         s.finished = false;
+                        s.status = None;
                     }
                 }
             },
@@ -403,4 +462,93 @@ fn audio_loop(rx: crossbeam_channel::Receiver<Cmd>, shared: Arc<Mutex<AudioSnaps
             }
         }
     }
+}
+
+/// Resolve a Spotify URI to a local audio file through a user-installed
+/// `yt-dlp`, caching the download by URI so replays are instant. Spotify's own
+/// streams are DRM-protected and are deliberately not touched here.
+fn resolve_spotify(uri: &Path, title: &str, artist: &str) -> Result<PathBuf, String> {
+    let key = uri.to_string_lossy();
+    let dir = crate::storage::data_dir().join("ytdlp");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create the yt-dlp cache: {e}"))?;
+    let stem = format!("{:016x}", {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        hasher.finish()
+    });
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if name.starts_with(&stem) {
+                return Ok(path);
+            }
+        }
+    }
+
+    let query = format!("{} {} audio", artist.trim(), title.trim());
+    let output_template = dir.join(format!("{stem}.%(ext)s"));
+    let output = std::process::Command::new("yt-dlp")
+        .args([
+            "--no-playlist",
+            "--no-warnings",
+            "--no-progress",
+            "--no-part",
+            "-f",
+            "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio",
+            "--print",
+            "after_move:filepath",
+            "-o",
+        ])
+        .arg(&output_template)
+        .arg(format!("ytsearch1:{query}"))
+        .output();
+
+    let output = match output {
+        Ok(output) => output,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(
+                "yt-dlp is not installed. Install it (`winget install yt-dlp`) to play Spotify tracks from YouTube."
+                    .into(),
+            )
+        }
+        Err(e) => return Err(format!("Could not start yt-dlp: {e}")),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let line = stderr
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("no answer from yt-dlp");
+        return Err(format!("yt-dlp could not find this track: {line}"));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Some(path) = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .last()
+    {
+        return Ok(path);
+    }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with(&stem))
+                .unwrap_or(false)
+            {
+                return Ok(path);
+            }
+        }
+    }
+    Err("yt-dlp downloaded nothing for this track".into())
 }

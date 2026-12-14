@@ -263,7 +263,7 @@ pub fn radial_glow(
     for i in 0..steps {
         let t = i as f32 / steps as f32;
         let r = radius * (1.0 - t * 0.75);
-        let a = (10.0 * (1.0 - t)).max(1.0) as u8;
+        let a = (5.0 * (1.0 - t)).max(1.0) as u8;
         painter.circle_filled(center, r, with_alpha(color, a));
     }
 }

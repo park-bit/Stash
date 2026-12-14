@@ -1,8 +1,9 @@
-//! Settings — folders, theme, playback and the local-first contract.
+//! Settings — accounts, extensions, folders, theme and playback.
 
 use eframe::egui::{self, Align, Layout, Pos2, Rounding, Sense, Stroke, Ui, Vec2};
 
-use crate::app::StashApp;
+use crate::app::{open_external, StashApp};
+use crate::extensions::{Extension, Extensions};
 use crate::icons::{self, Icon};
 use crate::model::ThemePref;
 use crate::storage;
@@ -19,7 +20,7 @@ impl StashApp {
         );
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new("Small surface, no accounts. Everything here is local.")
+            egui::RichText::new("Your library, a Spotify mirror and sandboxed extensions.")
                 .font(body(12.5))
                 .color(p.text_tertiary),
         );
@@ -30,6 +31,10 @@ impl StashApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_max_width(820.0);
+                self.spotify_card(ui, p);
+                ui.add_space(16.0);
+                self.extensions_card(ui, p);
+                ui.add_space(16.0);
                 self.folders_card(ui, p);
                 ui.add_space(16.0);
                 self.appearance_card(ui, p);
@@ -39,6 +44,466 @@ impl StashApp {
                 self.about_card(ui, p);
                 ui.add_space(30.0);
             });
+    }
+
+    // -----------------------------------------------------------------------
+    // Accounts
+    // -----------------------------------------------------------------------
+
+    fn spotify_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let signed_in = self.spotify.store.signed_in();
+        let profile = self.spotify.store.profile.clone();
+        let synced_at = self.spotify.store.synced_at;
+        let track_count = self.spotify.store.tracks.len();
+        let playlist_count = self.spotify.store.playlists.len();
+        let mut sign_in = false;
+        let mut sign_out = false;
+        let mut sync = false;
+
+        card(ui, p, |ui| {
+            heading(
+                ui,
+                p,
+                "Spotify",
+                Some("Library mirror · no DRM audio is fetched"),
+            );
+            ui.add_space(12.0);
+            if signed_in {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                    ui.painter()
+                        .circle_filled(rect.center(), 19.0, p.violet_soft);
+                    icons::draw(
+                        ui.painter(),
+                        egui::Rect::from_center_size(rect.center(), Vec2::splat(20.0)),
+                        Icon::Music,
+                        crate::model::Source::Spotify.color(),
+                    );
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                profile
+                                    .as_ref()
+                                    .map(|p| p.name.as_str())
+                                    .filter(|n| !n.is_empty())
+                                    .unwrap_or("Spotify account"),
+                            )
+                            .font(semibold(14.0))
+                            .color(p.text),
+                        );
+                        let mut line = format!(
+                            "{} {} · {} {}",
+                            track_count,
+                            if track_count == 1 { "track" } else { "tracks" },
+                            playlist_count,
+                            if playlist_count == 1 {
+                                "playlist"
+                            } else {
+                                "playlists"
+                            }
+                        );
+                        if let Some(product) = profile.as_ref().and_then(|p| p.product.as_deref()) {
+                            line.push_str(" · ");
+                            line.push_str(&product.to_uppercase());
+                        }
+                        if let Some(at) = synced_at {
+                            line.push_str(&format!(
+                                " · synced {}",
+                                relative_time(crate::model::now_unix() - at)
+                            ));
+                        }
+                        ui.label(
+                            egui::RichText::new(line)
+                                .font(body(11.5))
+                                .color(p.text_tertiary),
+                        );
+                    });
+                });
+                ui.add_space(12.0);
+                if self.spotify_busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new(if self.spotify_status.is_empty() {
+                                "Talking to Spotify…"
+                            } else {
+                                &self.spotify_status
+                            })
+                            .font(body(11.5))
+                            .color(p.cyan),
+                        );
+                    });
+                } else {
+                    ui.label(
+                        egui::RichText::new(
+                            "Liked Songs and playlists are mirrored into your library after each sync. Playback of Spotify tracks is DRM-protected; enable yt-dlp under Playback to resolve them from YouTube.",
+                        )
+                        .font(body(11.5))
+                        .color(p.text_secondary),
+                    );
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if components::pill_button(ui, p, "Sync now", Some(Icon::Repeat), true, 34.0)
+                        .clicked()
+                    {
+                        sync = true;
+                    }
+                    if components::pill_button(ui, p, "Disconnect", None, false, 34.0).clicked() {
+                        sign_out = true;
+                    }
+                });
+            } else {
+                ui.label(
+                    egui::RichText::new(
+                        "Sign in with the `sp_dc` cookie from open.spotify.com. Stash uses it only to read your liked songs and playlists; the cookie stays on this machine in %APPDATA%\\Stash\\spotify.json.",
+                    )
+                    .font(body(12.0))
+                    .color(p.text_secondary),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [430.0, 34.0],
+                        egui::TextEdit::singleline(&mut self.spotify_cookie)
+                            .password(true)
+                            .hint_text("sp_dc=…"),
+                    );
+                    if components::pill_button(ui, p, "Sign in", None, true, 34.0).clicked() {
+                        sign_in = true;
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "In your browser: open Spotify → DevTools → Application → Cookies → open.spotify.com → copy `sp_dc`.",
+                        )
+                        .font(body(11.0))
+                        .color(p.text_tertiary),
+                    );
+                    if ui
+                        .link(egui::RichText::new("Open Spotify").font(semibold(11.0)))
+                        .clicked()
+                    {
+                        open_external("https://open.spotify.com");
+                    }
+                });
+                if self.spotify_busy {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new(if self.spotify_status.is_empty() {
+                                "Talking to Spotify…"
+                            } else {
+                                &self.spotify_status
+                            })
+                            .font(body(11.5))
+                            .color(p.cyan),
+                        );
+                    });
+                }
+            }
+            if let Some(error) = &self.spotify_error {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(components::ellipsize(error, 700.0, 11.5))
+                        .font(body(11.5))
+                        .color(p.red),
+                );
+            }
+        });
+
+        if sign_in {
+            self.spotify_sign_in();
+        } else if sign_out {
+            self.spotify_sign_out();
+        } else if sync {
+            self.spotify_sync();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Extensions
+    // -----------------------------------------------------------------------
+
+    fn extensions_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let mut install = false;
+        let mut install_url: Option<String> = None;
+        let mut open_folder = false;
+        let mut toggle: Option<(String, bool)> = None;
+        let mut remove: Option<String> = None;
+        let mut reveal: Option<std::path::PathBuf> = None;
+        let mut setting_toggle: Option<(String, String, bool)> = None;
+        let extensions: Vec<Extension> = self.extensions.list.clone();
+        let state = self.state.clone();
+
+        card(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                heading(
+                    ui,
+                    p,
+                    "Extensions",
+                    Some("Revera action catalogue · sandboxed JavaScript"),
+                );
+            });
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(
+                    "Drop a Revera extension (manifest.json + main.js) into the extensions folder, or install its .zip. Extensions run in a sandbox: they see only their declared settings and can reach only the HTTPS hosts they list.",
+                )
+                .font(body(11.5))
+                .color(p.text_secondary),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if components::pill_button(ui, p, "Install .zip", Some(Icon::Plus), true, 34.0)
+                    .clicked()
+                {
+                    install = true;
+                }
+                if components::pill_button(ui, p, "Open folder", Some(Icon::Folder), false, 34.0)
+                    .clicked()
+                {
+                    open_folder = true;
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [430.0, 32.0],
+                    egui::TextEdit::singleline(&mut self.ext_url)
+                        .hint_text("https://…/extension.zip"),
+                );
+                if components::pill_button(ui, p, "Install from URL", None, false, 32.0).clicked()
+                    && !self.ext_url.trim().is_empty()
+                {
+                    install_url = Some(self.ext_url.trim().to_string());
+                }
+            });
+            ui.add_space(8.0);
+
+            if extensions.is_empty() {
+                ui.label(
+                    egui::RichText::new("No extensions installed.")
+                        .font(body(12.0))
+                        .color(p.text_tertiary),
+                );
+            }
+
+            for ext in &extensions {
+                let id = ext.manifest.id.clone();
+                let enabled = !state.extensions_disabled.contains(&id);
+                let settings = ext.resolved_settings(state.extension_settings.get(&id));
+                ui.add_space(10.0);
+                egui::Frame::none()
+                    .fill(p.elevated)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(egui::Margin::symmetric(14.0, 12.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(ext.name())
+                                        .font(semibold(13.5))
+                                        .color(p.text),
+                                );
+                                let mut meta = String::new();
+                                if !ext.manifest.version.is_empty() {
+                                    meta.push_str(&format!("v{}", ext.manifest.version));
+                                }
+                                if !ext.manifest.author.is_empty() {
+                                    if !meta.is_empty() {
+                                        meta.push_str(" · ");
+                                    }
+                                    meta.push_str(&ext.manifest.author);
+                                }
+                                if !meta.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(meta)
+                                            .font(body(10.5))
+                                            .color(p.text_tertiary),
+                                    );
+                                }
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if components::pill_button(ui, p, "Remove", None, false, 28.0)
+                                    .clicked()
+                                {
+                                    remove = Some(id.clone());
+                                }
+                                if components::pill_button(ui, p, "Reveal", None, false, 28.0)
+                                    .on_hover_text("Show this extension's files")
+                                    .clicked()
+                                {
+                                    reveal = Some(ext.dir.clone());
+                                }
+                                let label = if enabled { "Enabled" } else { "Off" };
+                                if components::pill_button(ui, p, label, None, enabled, 28.0)
+                                    .clicked()
+                                {
+                                    toggle = Some((id.clone(), !enabled));
+                                }
+                            });
+                        });
+                        if !ext.manifest.description.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(&ext.manifest.description)
+                                    .font(body(11.5))
+                                    .color(p.text_secondary),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for action in &ext.manifest.actions {
+                                let supported = matches!(
+                                    action.name.as_str(),
+                                    "lyrics.provide" | "network" | "settings.page"
+                                );
+                                let color = if supported { p.cyan } else { p.text_tertiary };
+                                let label = if action.name == "network" && !action.hosts.is_empty()
+                                {
+                                    format!("network: {}", action.hosts.join(", "))
+                                } else {
+                                    action.name.clone()
+                                };
+                                ui.label(
+                                    egui::RichText::new(label).font(semibold(10.0)).color(color),
+                                )
+                                .on_hover_text(
+                                    if action.why.is_empty() {
+                                        &action.name
+                                    } else {
+                                        &action.why
+                                    },
+                                );
+                                ui.add_space(10.0);
+                            }
+                        });
+                        if !ext.manifest.settings.is_empty() {
+                            ui.add_space(8.0);
+                            for setting in &ext.manifest.settings {
+                                let value = settings
+                                    .get(&setting.key)
+                                    .cloned()
+                                    .unwrap_or(serde_json::Value::Bool(false));
+                                if setting.kind == "toggle" {
+                                    let on = value.as_bool().unwrap_or(false);
+                                    let mut next = on;
+                                    if ui
+                                        .checkbox(
+                                            &mut next,
+                                            egui::RichText::new(if setting.label.is_empty() {
+                                                &setting.key
+                                            } else {
+                                                &setting.label
+                                            })
+                                            .font(body(11.5))
+                                            .color(p.text_secondary),
+                                        )
+                                        .changed()
+                                    {
+                                        setting_toggle =
+                                            Some((id.clone(), setting.key.clone(), next));
+                                    }
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{}: {}",
+                                            setting.label, value
+                                        ))
+                                        .font(body(11.0))
+                                        .color(p.text_tertiary),
+                                    );
+                                }
+                            }
+                        }
+                        let unsupported = ext.unsupported_actions();
+                        if !unsupported.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Not hosted in this build: {}",
+                                    unsupported
+                                        .iter()
+                                        .map(|a| a.name.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ))
+                                .font(body(10.5))
+                                .color(p.text_tertiary),
+                            );
+                        }
+                    });
+            }
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new(
+                    "Built-in sample: LRCLIB lyrics. Install it from the folder above; it ships as app.myspoti.samples.lrclib and stays off until you enable it.",
+                )
+                .font(body(10.5))
+                .color(p.text_tertiary),
+            );
+        });
+
+        if let Some((id, enabled)) = toggle {
+            if enabled {
+                self.state.extensions_disabled.remove(&id);
+            } else {
+                self.state.extensions_disabled.insert(id);
+            }
+            self.save();
+        } else if let Some(dir) = reveal {
+            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+        } else if let Some((id, key, value)) = setting_toggle {
+            self.state
+                .extension_settings
+                .entry(id)
+                .or_default()
+                .insert(key, serde_json::Value::Bool(value));
+            self.save();
+        } else if let Some(id) = remove {
+            if let Err(e) = self.extensions.remove(&id) {
+                self.toast(format!("Could not remove extension: {e}"));
+            } else {
+                self.state.extensions_disabled.remove(&id);
+                self.state.extension_settings.remove(&id);
+                self.save();
+                self.toast("Extension removed");
+            }
+        } else if let Some(url) = install_url {
+            match Extensions::install_url(&url) {
+                Ok(name) => {
+                    self.extensions.reload(&self.state);
+                    self.ext_url.clear();
+                    self.toast(format!("Installed {name}"));
+                }
+                Err(e) => self.toast(format!("Install failed: {e}")),
+            }
+        } else if install {
+            let picked = rfd::FileDialog::new()
+                .set_title("Install a Stash extension")
+                .add_filter("Extension package", &["zip"])
+                .pick_file();
+            if let Some(path) = picked {
+                match Extensions::install_zip(&path) {
+                    Ok(name) => {
+                        self.extensions.reload(&self.state);
+                        self.toast(format!("Installed {name}"));
+                    }
+                    Err(e) => self.toast(format!("Install failed: {e}")),
+                }
+            }
+        } else if open_folder {
+            let _ = std::fs::create_dir_all(&self.extensions.dir);
+            let _ = std::process::Command::new("explorer")
+                .arg(&self.extensions.dir)
+                .spawn();
+        }
     }
 
     fn folders_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -198,11 +663,38 @@ impl StashApp {
                 );
             });
             ui.add_space(14.0);
+            let mut ytdlp = self.state.ytdlp_enabled;
+            if ui
+                .checkbox(
+                    &mut ytdlp,
+                    egui::RichText::new("Play Spotify tracks through yt-dlp (experimental)")
+                        .font(body(12.0))
+                        .color(p.text_secondary),
+                )
+                .on_hover_text(
+                    "Spotify audio is DRM-protected. When yt-dlp is installed, Stash resolves the track from YouTube and caches it locally.",
+                )
+                .changed()
+            {
+                self.set_ytdlp(ytdlp);
+            }
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(if self.state.ytdlp_enabled {
+                    "yt-dlp will be used for Spotify tracks when it is on PATH."
+                } else {
+                    "Spotify tracks stay browse-only unless you turn this on."
+                })
+                .font(body(10.5))
+                .color(p.text_tertiary),
+            );
+            ui.add_space(14.0);
             let shortcuts = [
                 ("Space", "Play / pause"),
                 ("Ctrl + →", "Next track"),
                 ("Ctrl + ←", "Previous track"),
                 ("Ctrl + F", "Search your library"),
+                ("N", "Open Now Playing"),
                 ("Esc", "Close Now Playing or a menu"),
             ];
             for (keys, action) in shortcuts {
@@ -282,6 +774,8 @@ impl StashApp {
                 "Queue, shuffle, repeat, seek, volume and keyboard control",
                 "Word-synced .lrc lyrics with an auto-following highlight",
                 "Playlists, Liked Songs, search and album/artist pages",
+                "Spotify sign-in with a mirror of Liked Songs and playlists",
+                "Revera-style extensions with sandboxed lyrics providers",
                 "Dark, light and pure-black themes",
             ] {
                 bullet(ui, p, line);
@@ -293,7 +787,7 @@ impl StashApp {
                     .color(p.text),
             );
             for line in [
-                "Spotify and YouTube Music sync (Android uses private web sessions)",
+                "Spotify DRM audio and Google/YouTube sign-in",
                 "Lossless relay, casting and Listen Together",
             ] {
                 bullet(ui, p, line);
@@ -353,4 +847,17 @@ fn bullet(ui: &mut Ui, p: &Palette, text: &str) {
         );
     });
     ui.add_space(3.0);
+}
+
+fn relative_time(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    if seconds < 90 {
+        "just now".into()
+    } else if seconds < 3_600 {
+        format!("{} min ago", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{} hr ago", seconds / 3_600)
+    } else {
+        format!("{} days ago", seconds / 86_400)
+    }
 }

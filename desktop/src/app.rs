@@ -1,5 +1,6 @@
 //! Application shell: navigation, sidebar, docked player, menus and state.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -8,11 +9,13 @@ use eframe::egui::{
     self, Align, Align2, Color32, Layout, Pos2, Rect, Rounding, Sense, Stroke, Vec2,
 };
 
+use crate::extensions::{self, ExtLyrics, Extensions, LyricsQuery};
 use crate::icons::{self, Icon};
 use crate::library::{spawn_scan, Library, ScanMsg};
-use crate::lyrics::{self, Lyrics};
-use crate::model::{fmt_duration, path_key, Playable, Playlist, ThemePref};
+use crate::lyrics::{self, LyricLine, Lyrics};
+use crate::model::{fmt_duration, path_key, Playable, Playlist, Source, ThemePref};
 use crate::player::Player;
+use crate::spotify::{self, Spotify};
 use crate::storage;
 use crate::theme::{self, body, display, display_bold, semibold, Palette, PLAYER_H, SIDEBAR_W};
 use crate::ui::components::{self, CoverCache};
@@ -77,6 +80,7 @@ enum MenuAction {
     RemoveFrom(u64),
     Album(usize),
     Artist(usize),
+    OpenInSpotify,
 }
 
 pub struct StashApp {
@@ -107,6 +111,22 @@ pub struct StashApp {
     pub rename: Option<(u64, String)>,
     pub confirm_delete: Option<u64>,
     pub audio_error_shown: bool,
+    // Accounts
+    pub spotify: Spotify,
+    pub spotify_rx: Option<Receiver<spotify::Msg>>,
+    pub spotify_busy: bool,
+    pub spotify_status: String,
+    pub spotify_cookie: String,
+    pub spotify_error: Option<String>,
+    /// First artwork index owned by Spotify covers; trimmed on every re-merge.
+    pub remote_cover_start: Option<usize>,
+    // Extensions
+    pub extensions: Extensions,
+    pub ext_lyrics_rx: Option<Receiver<Result<Option<ExtLyrics>, String>>>,
+    pub ext_lyrics_path: Option<PathBuf>,
+    pub ext_lyrics_cache: HashMap<String, Option<Lyrics>>,
+    pub lyrics_provider: Option<String>,
+    pub ext_url: String,
 }
 
 impl StashApp {
@@ -115,7 +135,10 @@ impl StashApp {
         let state = storage::load();
         let mut library = Library::default();
         library.folders = state.folders.clone();
-        let player = Player::new(state.volume);
+        let mut player = Player::new(state.volume);
+        player.allow_ytdlp = state.ytdlp_enabled;
+        let extensions = Extensions::load(&state);
+        let spotify = Spotify::load();
         let mut app = Self {
             state,
             library,
@@ -144,8 +167,22 @@ impl StashApp {
             rename: None,
             confirm_delete: None,
             audio_error_shown: false,
+            spotify,
+            spotify_rx: None,
+            spotify_busy: false,
+            spotify_status: String::new(),
+            spotify_cookie: String::new(),
+            spotify_error: None,
+            remote_cover_start: None,
+            extensions,
+            ext_lyrics_rx: None,
+            ext_lyrics_path: None,
+            ext_lyrics_cache: HashMap::new(),
+            lyrics_provider: None,
+            ext_url: String::new(),
         };
         app.restore_route();
+        app.merge_remote();
         if !app.library.folders.is_empty() {
             app.start_scan();
         }
@@ -236,13 +273,10 @@ impl StashApp {
         self.state.folders = self.library.folders.clone();
         self.save();
         if self.library.folders.is_empty() {
-            self.library.tracks.clear();
-            self.library.albums.clear();
-            self.library.artists.clear();
-            self.library.artworks.clear();
+            self.library.replace(Vec::new(), Vec::new(), Vec::new());
             self.covers.clear();
-            self.daily_mix.clear();
-            self.recent_tracks.clear();
+            self.remote_cover_start = None;
+            self.merge_remote();
             return;
         }
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -286,7 +320,8 @@ impl StashApp {
             self.library.replace(folders, tracks, artworks);
             self.scan_rx = None;
             self.covers.clear();
-            self.rebuild_home();
+            self.remote_cover_start = None;
+            self.merge_remote();
             self.refresh_player_meta();
             self.state.folders = self.library.folders.clone();
             self.save();
@@ -347,7 +382,197 @@ impl StashApp {
                 item.format = track.format.clone();
                 item.bit_depth = track.bit_depth;
                 item.sample_rate = track.sample_rate;
+                item.source = track.source;
+                item.remote_uri = track.remote_uri.clone();
             }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Spotify
+    // -----------------------------------------------------------------------
+
+    /// Rebuild the library as local tracks + the current Spotify mirror.
+    /// Spotify covers are appended after the local artwork, so local artwork
+    /// indices stay valid; `remote_cover_start` lets the next merge replace
+    /// only the remote tail.
+    pub fn merge_remote(&mut self) {
+        let mut local: Vec<crate::model::Track> = self
+            .library
+            .tracks
+            .drain(..)
+            .filter(|t| t.source == Source::Local)
+            .collect();
+
+        if let Some(start) = self.remote_cover_start {
+            if start <= self.library.artworks.len() {
+                self.library.artworks.truncate(start);
+            }
+            self.covers.clear();
+        }
+        self.remote_cover_start = Some(self.library.artworks.len());
+
+        let mut url_art: HashMap<String, usize> = HashMap::new();
+        for (url, art) in spotify::load_covers(&self.spotify.store) {
+            let idx = self.library.artworks.len();
+            self.library.artworks.push(art);
+            url_art.insert(url, idx);
+        }
+
+        for remote in &self.spotify.store.tracks {
+            let art = remote
+                .art_url
+                .as_ref()
+                .and_then(|url| url_art.get(url))
+                .copied();
+            local.push(spotify::remote_track_to_track(remote, art));
+        }
+        self.library.tracks = local;
+        self.library.index();
+
+        // Liked Songs mirror: keep the local likes and add Spotify's.
+        for remote in &self.spotify.store.tracks {
+            self.state
+                .liked
+                .insert(path_key(std::path::Path::new(&remote.uri)));
+        }
+
+        // Playlist mirrors: update by Spotify id, create missing, drop stale.
+        let mut current_ids = std::collections::HashSet::new();
+        for remote in &self.spotify.store.playlists {
+            let Some(spotify_id) = remote.uri.rsplit(':').next().map(str::to_string) else {
+                continue;
+            };
+            current_ids.insert(spotify_id.clone());
+            if let Some(existing) = self
+                .state
+                .playlists
+                .iter_mut()
+                .find(|p| p.spotify_id.as_deref() == Some(spotify_id.as_str()))
+            {
+                existing.name = remote.name.clone();
+                existing.tracks = remote.track_uris.clone();
+            } else {
+                let id = self.state.playlists.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+                self.state.playlists.push(Playlist {
+                    id,
+                    name: remote.name.clone(),
+                    tracks: remote.track_uris.clone(),
+                    created: crate::model::now_unix(),
+                    spotify_id: Some(spotify_id),
+                });
+            }
+        }
+        self.state.playlists.retain(|p| match &p.spotify_id {
+            Some(id) => current_ids.contains(id),
+            None => true,
+        });
+
+        self.rebuild_home();
+        self.save();
+    }
+
+    pub fn spotify_sign_in(&mut self) {
+        if self.spotify_busy {
+            return;
+        }
+        self.spotify_error = None;
+        self.spotify_busy = true;
+        self.spotify_status = "Connecting to Spotify…".into();
+        let cookie = std::mem::take(&mut self.spotify_cookie);
+        self.spotify_rx = Some(spotify::spawn_sign_in(
+            cookie,
+            self.spotify.store.device_id.clone(),
+        ));
+    }
+
+    pub fn spotify_sync(&mut self) {
+        if self.spotify_busy || !self.spotify.store.signed_in() {
+            return;
+        }
+        self.spotify_error = None;
+        self.spotify_busy = true;
+        self.spotify_status = "Syncing your Spotify library…".into();
+        self.spotify_rx = Some(spotify::spawn_sync(self.spotify.store.clone()));
+    }
+
+    pub fn spotify_sign_out(&mut self) {
+        self.spotify_rx = None;
+        self.spotify_busy = false;
+        self.spotify_status.clear();
+        self.spotify_error = None;
+        self.spotify.sign_out();
+        self.state.liked.retain(|key| !key.starts_with("spotify:"));
+        self.state.playlists.retain(|p| p.spotify_id.is_none());
+        self.merge_remote();
+        self.toast("Disconnected from Spotify");
+    }
+
+    fn poll_spotify(&mut self, ctx: &egui::Context) {
+        let mut messages = Vec::new();
+        if let Some(rx) = &self.spotify_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => messages.push(msg),
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        messages.push(spotify::Msg::Error(
+                            "Spotify sync stopped unexpectedly".into(),
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        let mut finished = false;
+        for msg in messages {
+            match msg {
+                spotify::Msg::Progress(line) => {
+                    self.spotify_status = line;
+                    self.spotify_busy = true;
+                }
+                spotify::Msg::SignedIn(store) => {
+                    self.spotify.store = *store;
+                    let _ = self.spotify.save();
+                    self.spotify_error = None;
+                    self.spotify_status = "Signed in — syncing your library…".into();
+                    self.toast("Connected to Spotify");
+                }
+                spotify::Msg::Synced(store) => {
+                    let tracks = store.tracks.len();
+                    self.spotify.store = *store;
+                    let _ = self.spotify.save();
+                    self.merge_remote();
+                    self.spotify_busy = false;
+                    self.spotify_status.clear();
+                    self.spotify_error = None;
+                    self.toast(format!("Spotify synced — {tracks} tracks"));
+                    finished = true;
+                    ctx.request_repaint();
+                }
+                spotify::Msg::Error(error) => {
+                    self.spotify_error = Some(error.clone());
+                    self.spotify_busy = false;
+                    self.spotify_status.clear();
+                    self.toast(error);
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            self.spotify_rx = None;
+        }
+        if self.spotify_busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    pub fn set_ytdlp(&mut self, enabled: bool) {
+        self.state.ytdlp_enabled = enabled;
+        self.player.allow_ytdlp = enabled;
+        self.save();
+        if enabled {
+            self.toast("Spotify tracks will be resolved through yt-dlp");
         }
     }
 
@@ -419,13 +644,113 @@ impl StashApp {
     }
 
     pub fn refresh_lyrics(&mut self) {
-        let path = self.player.current_item().map(|p| p.path.clone());
-        if path == self.lyrics_path {
+        let Some(item) = self.player.current_item().cloned() else {
+            self.lyrics = None;
+            self.lyrics_path = None;
+            self.lyrics_provider = None;
+            self.last_lyric_active = None;
+            return;
+        };
+        let path = item.path.clone();
+        if self.lyrics_path.as_ref() == Some(&path) {
             return;
         }
-        self.lyrics_path = path.clone();
-        self.lyrics = path.and_then(|p| lyrics::load_for(&p));
+        self.lyrics_path = Some(path.clone());
+        self.lyrics = lyrics::load_for(&path);
+        self.lyrics_provider = None;
         self.last_lyric_active = None;
+        if self.lyrics.is_some() {
+            return;
+        }
+        // A lookup for an older track is no longer useful.
+        if self.ext_lyrics_path.as_ref() != Some(&path) {
+            self.ext_lyrics_rx = None;
+            self.ext_lyrics_path = None;
+        }
+
+        let key = path_key(&path);
+        if let Some(cached) = self.ext_lyrics_cache.get(&key) {
+            self.lyrics = cached.clone();
+            if cached.is_some() {
+                self.lyrics_provider = Some("Extension".into());
+            }
+            return;
+        }
+        let available = self.extensions.lyrics_extensions(&self.state);
+        if available.is_empty() {
+            return;
+        }
+        self.ext_lyrics_path = Some(path.clone());
+        self.ext_lyrics_rx = Some(extensions::spawn_lyrics(
+            available,
+            self.state.extension_settings.clone(),
+            LyricsQuery {
+                title: item.title.clone(),
+                artist: item.artist.clone(),
+                album: item.album.clone(),
+                duration_ms: item.duration * 1000.0,
+            },
+        ));
+    }
+
+    fn poll_ext_lyrics(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.ext_lyrics_rx else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(300));
+                return;
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                Some(Err("The lyrics extension stopped early".into()))
+            }
+        };
+        self.ext_lyrics_rx = None;
+        let Some(path) = self.ext_lyrics_path.take() else {
+            return;
+        };
+        let key = path_key(&path);
+        let Some(result) = result else {
+            return;
+        };
+        match result {
+            Ok(Some(found)) => {
+                let parsed = Lyrics {
+                    lines: found
+                        .lines
+                        .iter()
+                        .map(|line| LyricLine {
+                            time: line.time,
+                            text: line.text.clone(),
+                        })
+                        .collect(),
+                    synced: !found.lines.is_empty(),
+                    fallback: found.plain.clone(),
+                };
+                if !found.settings.is_empty() {
+                    self.state
+                        .extension_settings
+                        .insert(found.extension.clone(), found.settings.clone());
+                    self.save();
+                }
+                self.ext_lyrics_cache
+                    .insert(key.clone(), Some(parsed.clone()));
+                if self.lyrics_path.as_ref().map(|p| path_key(p)) == Some(key) {
+                    self.lyrics = Some(parsed);
+                    self.lyrics_provider = Some(found.provider);
+                    self.last_lyric_active = None;
+                }
+            }
+            Ok(None) => {
+                self.ext_lyrics_cache.insert(key, None);
+            }
+            Err(error) => {
+                self.ext_lyrics_cache.insert(key, None);
+                self.toast(format!("Lyrics extension: {error}"));
+            }
+        }
     }
 
     pub fn is_current(&self, track_id: usize) -> bool {
@@ -597,15 +922,19 @@ impl StashApp {
         if ctx.wants_keyboard_input() {
             return;
         }
-        let (space, right, left, escape, ctrl_f) = ctx.input(|i| {
+        let (space, right, left, escape, ctrl_f, now_playing) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Space),
                 i.key_pressed(egui::Key::ArrowRight) && i.modifiers.command,
                 i.key_pressed(egui::Key::ArrowLeft) && i.modifiers.command,
                 i.key_pressed(egui::Key::Escape),
                 i.key_pressed(egui::Key::F) && i.modifiers.command,
+                i.key_pressed(egui::Key::N) && !i.modifiers.command,
             )
         });
+        if now_playing {
+            self.open_now_playing();
+        }
         if ctrl_f {
             self.go(Route::Search);
             self.focus_search = true;
@@ -643,6 +972,8 @@ impl eframe::App for StashApp {
 
         self.poll_scan(ctx);
         self.poll_playback(ctx);
+        self.poll_spotify(ctx);
+        self.poll_ext_lyrics(ctx);
         self.handle_keys(ctx);
 
         if self.route == Route::NowPlaying {
@@ -654,7 +985,8 @@ impl eframe::App for StashApp {
                     .frame(
                         egui::Frame::none()
                             .fill(theme::frosted(&p))
-                            .stroke(Stroke::new(1.0_f32, p.border)),
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .inner_margin(egui::Margin::symmetric(16.0, 6.0)),
                     )
                     .show(ctx, |ui| self.player_bar(ui, &p));
             }
@@ -763,13 +1095,20 @@ impl StashApp {
             .auto_shrink([false, false])
             .max_height((ui.available_height() - 130.0).max(100.0))
             .show(ui, |ui| {
-                let playlists: Vec<(u64, String, usize)> = self
+                let playlists: Vec<(u64, String, usize, bool)> = self
                     .state
                     .playlists
                     .iter()
-                    .map(|pl| (pl.id, pl.name.clone(), pl.tracks.len()))
+                    .map(|pl| {
+                        (
+                            pl.id,
+                            pl.name.clone(),
+                            pl.tracks.len(),
+                            pl.spotify_id.is_some(),
+                        )
+                    })
                     .collect();
-                for (id, name, count) in playlists {
+                for (id, name, count, is_spotify) in playlists {
                     let selected = self.route == Route::Playlist(PlaylistRef::User(id));
                     if mini_row(
                         ui,
@@ -778,7 +1117,11 @@ impl StashApp {
                         &name,
                         Some(&format!("{count} songs")),
                         selected,
-                        p.violet,
+                        if is_spotify {
+                            Source::Spotify.color()
+                        } else {
+                            p.violet
+                        },
                     ) {
                         action = Some(Route::Playlist(PlaylistRef::User(id)));
                     }
@@ -884,176 +1227,175 @@ impl StashApp {
 
         ui.add_space(4.0);
         let row_h = PLAYER_H - 28.0;
-        ui.horizontal(|ui| {
-            let total_w = ui.available_width();
-            let left_w = (total_w * 0.30).max(230.0);
-            let right_w = (total_w * 0.28).max(210.0);
-
-            ui.allocate_ui_with_layout(
-                Vec2::new(left_w, row_h),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    let art_size = 56.0;
-                    let (art_rect, resp) =
-                        ui.allocate_exact_size(Vec2::splat(art_size), Sense::click());
-                    components::paint_cover(
-                        ui,
-                        &mut self.covers,
-                        &self.library,
-                        art_rect,
-                        item.art,
-                        &item.title,
-                        8.0,
-                    );
-                    if resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        self.open_now_playing();
-                    }
-                    ui.add_space(10.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        let title = components::ellipsize(&item.title, left_w * 0.62, 14.0);
-                        ui.label(
-                            egui::RichText::new(title)
-                                .font(semibold(13.5))
-                                .color(p.text),
-                        );
-                        ui.label(
-                            egui::RichText::new(components::ellipsize(
-                                &item.artist,
-                                left_w * 0.62,
-                                12.0,
-                            ))
-                            .font(body(12.0))
-                            .color(p.text_secondary),
-                        );
-                    });
-                },
-            );
-
-            let center_w = total_w - left_w - right_w;
-            ui.allocate_ui_with_layout(
-                Vec2::new(center_w, row_h),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    let controls_w = 3.0 * 44.0 + 2.0 * 40.0 + 16.0;
-                    ui.add_space(((center_w - controls_w) / 2.0).max(0.0));
-                    if components::small_icon_button(
-                        ui,
-                        p,
-                        Icon::Shuffle,
-                        17.0,
-                        self.player.shuffle,
-                        "Shuffle",
-                    )
+        let total_w = ui.available_width();
+        let left_w = (total_w * 0.30).max(230.0);
+        let right_w = (total_w * 0.28).max(210.0);
+        let center_w = (total_w - left_w - right_w).max(240.0);
+        let row_origin = ui.cursor().min;
+        let left_rect = Rect::from_min_size(row_origin, Vec2::new(left_w, row_h));
+        let center_rect = Rect::from_min_size(
+            Pos2::new(left_rect.right(), row_origin.y),
+            Vec2::new(center_w, row_h),
+        );
+        let right_rect = Rect::from_min_size(
+            Pos2::new(center_rect.right(), row_origin.y),
+            Vec2::new(right_w, row_h),
+        );
+        ui.allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(left_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                let art_size = 56.0;
+                let (art_rect, resp) =
+                    ui.allocate_exact_size(Vec2::splat(art_size), Sense::click());
+                components::paint_cover(
+                    ui,
+                    &mut self.covers,
+                    &self.library,
+                    art_rect,
+                    item.art,
+                    &item.title,
+                    8.0,
+                );
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
-                    {
-                        self.player.toggle_shuffle();
-                    }
-                    if components::small_icon_button(ui, p, Icon::Prev, 20.0, false, "Previous")
-                        .clicked()
-                    {
-                        self.player.previous();
-                    }
-                    ui.add_space(4.0);
-                    if components::play_circle(ui, p, 40.0, snap.playing).clicked() {
-                        self.player.toggle();
-                        if !snap.playing {
-                            self.record_play();
-                        }
-                    }
-                    ui.add_space(4.0);
-                    if components::small_icon_button(ui, p, Icon::Next, 20.0, false, "Next")
-                        .clicked()
-                    {
-                        self.player.next(false);
+                {
+                    self.open_now_playing();
+                }
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let title = components::ellipsize(&item.title, left_w * 0.62, 14.0);
+                    ui.label(
+                        egui::RichText::new(title)
+                            .font(semibold(13.5))
+                            .color(p.text),
+                    );
+                    ui.label(
+                        egui::RichText::new(components::ellipsize(
+                            &item.artist,
+                            left_w * 0.62,
+                            12.0,
+                        ))
+                        .font(body(12.0))
+                        .color(p.text_secondary),
+                    );
+                });
+            },
+        );
+
+        ui.allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(center_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                let controls_w = 4.0 * 30.0 + 40.0 + 26.0;
+                ui.add_space(((center_w - controls_w) / 2.0).max(0.0));
+                if components::small_icon_button(
+                    ui,
+                    p,
+                    Icon::Shuffle,
+                    17.0,
+                    self.player.shuffle,
+                    "Shuffle",
+                )
+                .clicked()
+                {
+                    self.player.toggle_shuffle();
+                }
+                if components::small_icon_button(ui, p, Icon::Prev, 20.0, false, "Previous")
+                    .clicked()
+                {
+                    self.player.previous();
+                }
+                ui.add_space(4.0);
+                if components::play_circle(ui, p, 40.0, snap.playing).clicked() {
+                    self.player.toggle();
+                    if !snap.playing {
                         self.record_play();
                     }
-                    let repeat_icon = match self.player.repeat {
-                        crate::model::Repeat::One => Icon::RepeatOne,
-                        _ => Icon::Repeat,
-                    };
-                    if components::small_icon_button(
-                        ui,
-                        p,
-                        repeat_icon,
-                        17.0,
-                        self.player.repeat != crate::model::Repeat::Off,
-                        "Repeat",
-                    )
-                    .clicked()
-                    {
-                        self.player.cycle_repeat();
-                    }
-                    ui.add_space(10.0);
-                    ui.label(
-                        egui::RichText::new(fmt_duration(snap.position))
-                            .font(body(11.0))
-                            .color(p.text_tertiary),
-                    );
-                    ui.label(
-                        egui::RichText::new("/")
-                            .font(body(11.0))
-                            .color(p.text_tertiary),
-                    );
-                    ui.label(
-                        egui::RichText::new(fmt_duration(duration))
-                            .font(body(11.0))
-                            .color(p.text_tertiary),
-                    );
-                },
-            );
+                }
+                ui.add_space(4.0);
+                if components::small_icon_button(ui, p, Icon::Next, 20.0, false, "Next").clicked() {
+                    self.player.next(false);
+                    self.record_play();
+                }
+                let repeat_icon = match self.player.repeat {
+                    crate::model::Repeat::One => Icon::RepeatOne,
+                    _ => Icon::Repeat,
+                };
+                if components::small_icon_button(
+                    ui,
+                    p,
+                    repeat_icon,
+                    17.0,
+                    self.player.repeat != crate::model::Repeat::Off,
+                    "Repeat",
+                )
+                .clicked()
+                {
+                    self.player.cycle_repeat();
+                }
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(fmt_duration(snap.position))
+                        .font(body(11.0))
+                        .color(p.text_tertiary),
+                );
+                ui.label(
+                    egui::RichText::new("/")
+                        .font(body(11.0))
+                        .color(p.text_tertiary),
+                );
+                ui.label(
+                    egui::RichText::new(fmt_duration(duration))
+                        .font(body(11.0))
+                        .color(p.text_tertiary),
+                );
+            },
+        );
 
-            ui.allocate_ui_with_layout(
-                Vec2::new(right_w, row_h),
-                Layout::right_to_left(Align::Center),
-                |ui| {
-                    if components::small_icon_button(
-                        ui,
-                        p,
-                        Icon::Queue,
-                        17.0,
-                        self.show_queue,
-                        "Queue",
-                    )
+        ui.allocate_new_ui(
+            egui::UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+            |ui| {
+                if components::small_icon_button(ui, p, Icon::Queue, 17.0, self.show_queue, "Queue")
                     .clicked()
-                    {
-                        self.show_queue = !self.show_queue;
-                        self.open_now_playing();
-                    }
-                    if components::small_icon_button(ui, p, Icon::Music, 17.0, false, "Lyrics")
-                        .clicked()
-                    {
-                        self.show_lyrics = true;
-                        self.open_now_playing();
-                    }
-                    ui.add_space(6.0);
-                    let mut vol = self.state.volume;
-                    let slider = egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false);
-                    if ui
-                        .add_sized([86.0, 18.0], slider)
-                        .on_hover_text("Volume")
-                        .changed()
-                    {
-                        self.state.volume = vol;
-                        self.player.set_volume(vol);
-                        self.save();
-                    }
-                    icons::draw(
-                        ui.painter(),
-                        Rect::from_center_size(
-                            Pos2::new(ui.min_rect().right() - 8.0, ui.min_rect().center().y),
-                            Vec2::splat(16.0),
-                        ),
-                        Icon::Volume,
-                        p.text_secondary,
-                    );
-                    ui.add_space(22.0);
-                },
-            );
-        });
+                {
+                    self.show_queue = !self.show_queue;
+                    self.open_now_playing();
+                }
+                if components::small_icon_button(ui, p, Icon::Music, 17.0, false, "Lyrics")
+                    .clicked()
+                {
+                    self.show_lyrics = true;
+                    self.open_now_playing();
+                }
+                ui.add_space(8.0);
+                let (vr, _) = ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::hover());
+                icons::draw(
+                    ui.painter(),
+                    Rect::from_center_size(vr.center(), Vec2::splat(16.0)),
+                    Icon::Volume,
+                    p.text_secondary,
+                );
+                let mut vol = self.state.volume;
+                let slider = egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false);
+                if ui
+                    .add_sized([86.0, 18.0], slider)
+                    .on_hover_text("Volume")
+                    .changed()
+                {
+                    self.state.volume = vol;
+                    self.player.set_volume(vol);
+                    self.save();
+                }
+                ui.add_space(6.0);
+            },
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1070,6 +1412,7 @@ impl StashApp {
         };
         let track_path = track.path.clone();
         let track_artist = track.artist.clone();
+        let has_remote = track.remote_uri.is_some();
         let liked = self.state.liked.contains(&path_key(&track_path));
         let album_id = self
             .library
@@ -1136,6 +1479,16 @@ impl StashApp {
                             &mut actions,
                             MenuAction::Queue,
                         );
+                        if has_remote {
+                            menu_item(
+                                ui,
+                                p,
+                                "Open in Spotify",
+                                Some(Icon::Play),
+                                &mut actions,
+                                MenuAction::OpenInSpotify,
+                            );
+                        }
                         ui.separator();
                         menu_item(
                             ui,
@@ -1232,6 +1585,16 @@ impl StashApp {
                 MenuAction::RemoveFrom(id) => self.remove_from_playlist(id, menu.track_id),
                 MenuAction::Album(id) => self.go(Route::Album(id)),
                 MenuAction::Artist(id) => self.go(Route::Artist(id)),
+                MenuAction::OpenInSpotify => {
+                    if let Some(uri) = self
+                        .library
+                        .tracks
+                        .get(menu.track_id)
+                        .and_then(|t| t.remote_uri.as_deref())
+                    {
+                        open_spotify_uri(uri);
+                    }
+                }
             }
         }
         if closed {
@@ -1356,11 +1719,11 @@ fn paint_wordmark(ui: &mut egui::Ui, p: &Palette) {
     let spacing = 1.0;
     let count = text.chars().count().max(1) as f32;
     for (i, ch) in text.chars().enumerate() {
-        let g = ui
-            .painter()
-            .layout_no_wrap(ch.to_string(), font.clone(), p.text);
         let t = i as f32 / (count - 1.0).max(1.0);
         let color = lerp_color(p.violet, p.text, t * 0.75);
+        let g = ui
+            .painter()
+            .layout_no_wrap(ch.to_string(), font.clone(), color);
         ui.painter().galley(
             Pos2::new(x, rect.center().y - g.size().y / 2.0),
             g.clone(),
@@ -1373,6 +1736,29 @@ fn paint_wordmark(ui: &mut egui::Ui, p: &Palette) {
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+}
+
+pub(crate) fn open_external(url: &str) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn open_spotify_uri(uri: &str) {
+    let parts: Vec<&str> = uri.split(':').collect();
+    if parts.len() == 3 {
+        open_external(&format!(
+            "https://open.spotify.com/{}/{}",
+            parts[1], parts[2]
+        ));
+    }
 }
 
 fn nav_item(

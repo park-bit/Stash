@@ -25,7 +25,8 @@ pub fn load() -> PersistedState {
     let Ok(text) = std::fs::read_to_string(&path) else {
         return PersistedState::default();
     };
-    match serde_json::from_str(&text) {
+    let text = text.trim_start_matches('\u{feff}');
+    match serde_json::from_str(text) {
         Ok(state) => state,
         Err(e) => {
             eprintln!("stash: ignoring unreadable state file ({e})");

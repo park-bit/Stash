@@ -10,7 +10,7 @@ use eframe::egui::{
 
 use crate::icons::{self, Icon};
 use crate::library::Library;
-use crate::model::{fmt_duration, Album, Artist, Track};
+use crate::model::{fmt_duration, Album, Artist, Source, Track};
 use crate::theme::{self, body, display, semibold, Palette};
 
 pub type CoverCache = HashMap<usize, TextureHandle>;
@@ -800,10 +800,21 @@ pub fn track_row(
         painter.text(
             Pos2::new(more_rect.left() - 34.0, rect.center().y),
             Align2::RIGHT_CENTER,
-            duration,
+            duration.clone(),
             body(12.5),
             p.text_tertiary,
         );
+        if track.source != Source::Local {
+            let duration_w = painter
+                .layout_no_wrap(duration, body(12.5), p.text_tertiary)
+                .size()
+                .x;
+            painter.circle_filled(
+                Pos2::new(more_rect.left() - 34.0 - duration_w - 10.0, rect.center().y),
+                3.0,
+                track.source.color(),
+            );
+        }
 
         icons::draw(
             painter,

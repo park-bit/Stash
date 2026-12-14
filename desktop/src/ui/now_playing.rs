@@ -149,45 +149,54 @@ impl StashApp {
                                 .color(p.text),
                             );
                             ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                let name = egui::RichText::new(&item.artist)
-                                    .font(medium(15.0))
-                                    .color(p.text_secondary);
-                                let resp = ui.add(egui::Label::new(name).sense(Sense::click()));
-                                if resp
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    if let Some(aid) = self
-                                        .library
-                                        .artists
-                                        .iter()
-                                        .find(|a| a.name.eq_ignore_ascii_case(&item.artist))
-                                        .map(|a| a.id)
+                            let name_w = ui
+                                .painter()
+                                .layout_no_wrap(item.artist.clone(), medium(15.0), p.text_secondary)
+                                .size()
+                                .x;
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(name_w + 34.0, 30.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    let name = egui::RichText::new(&item.artist)
+                                        .font(medium(15.0))
+                                        .color(p.text_secondary);
+                                    let resp = ui.add(egui::Label::new(name).sense(Sense::click()));
+                                    if resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
                                     {
-                                        self.go(Route::Artist(aid));
+                                        if let Some(aid) = self
+                                            .library
+                                            .artists
+                                            .iter()
+                                            .find(|a| a.name.eq_ignore_ascii_case(&item.artist))
+                                            .map(|a| a.id)
+                                        {
+                                            self.go(Route::Artist(aid));
+                                        }
                                     }
-                                }
-                                ui.add_space(2.0);
-                                if components::small_icon_button(
-                                    ui,
-                                    p,
-                                    if liked {
-                                        Icon::HeartFilled
-                                    } else {
-                                        Icon::Heart
-                                    },
-                                    16.0,
-                                    liked,
-                                    if liked { "Unlike" } else { "Like" },
-                                )
-                                .clicked()
-                                {
-                                    if let Some(id) = item.track_id {
-                                        self.toggle_like(id);
+                                    ui.add_space(2.0);
+                                    if components::small_icon_button(
+                                        ui,
+                                        p,
+                                        if liked {
+                                            Icon::HeartFilled
+                                        } else {
+                                            Icon::Heart
+                                        },
+                                        16.0,
+                                        liked,
+                                        if liked { "Unlike" } else { "Like" },
+                                    )
+                                    .clicked()
+                                    {
+                                        if let Some(id) = item.track_id {
+                                            self.toggle_like(id);
+                                        }
                                     }
-                                }
-                            });
+                                },
+                            );
 
                             let quality = if item.is_lossless() {
                                 match (item.bit_depth, item.sample_rate) {
@@ -209,6 +218,15 @@ impl StashApp {
                                     p.text_tertiary
                                 },
                             ));
+                            if let Some(status) = &snap.status {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        egui::RichText::new(status).font(body(11.0)).color(p.cyan),
+                                    );
+                                });
+                            }
 
                             ui.add_space(18.0);
                             if let Some(target) = np_progress(
@@ -216,34 +234,36 @@ impl StashApp {
                                 p,
                                 snap.position,
                                 duration,
-                                (left_w - 50.0).max(200.0),
+                                (art_size - 6.0).max(200.0),
                             ) {
                                 self.player.seek(target);
                             }
-                            ui.horizontal(|ui| {
-                                ui.add_space(18.0);
-                                ui.label(
-                                    egui::RichText::new(fmt_duration(snap.position))
-                                        .font(body(11.5))
-                                        .color(p.text_secondary),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.add_space(18.0);
-                                    let remaining = (duration - snap.position).max(0.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(art_size, 20.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "-{}",
-                                            fmt_duration(remaining)
-                                        ))
-                                        .font(body(11.5))
-                                        .color(p.text_secondary),
+                                        egui::RichText::new(fmt_duration(snap.position))
+                                            .font(body(11.5))
+                                            .color(p.text_secondary),
                                     );
-                                });
-                            });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let remaining = (duration - snap.position).max(0.0);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "-{}",
+                                                fmt_duration(remaining)
+                                            ))
+                                            .font(body(11.5))
+                                            .color(p.text_secondary),
+                                        );
+                                    });
+                                },
+                            );
 
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
-                                let controls_w = 5.0 * 46.0 + 64.0;
+                                let controls_w = 4.0 * 30.0 + 60.0 + 6.0;
                                 ui.add_space(((left_w - controls_w) / 2.0).max(0.0));
                                 if components::small_icon_button(
                                     ui,
@@ -356,6 +376,13 @@ impl StashApp {
                                 .color(p.cyan),
                         );
                     }
+                }
+                if let Some(provider) = &self.lyrics_provider {
+                    ui.label(
+                        egui::RichText::new(components::ellipsize(provider, 240.0, 10.0))
+                            .font(body(10.0))
+                            .color(p.text_tertiary),
+                    );
                 }
             });
         });

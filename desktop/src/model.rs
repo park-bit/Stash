@@ -1,6 +1,6 @@
 //! Core domain types shared by the library, player and UI.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use eframe::egui::Color32;
@@ -88,12 +88,28 @@ pub fn dominant_color(rgba: &[u8]) -> Color32 {
     let mut r = (r / n) as f32;
     let mut g = (g / n) as f32;
     let mut b = (b / n) as f32;
-    // Lift very dark art so the wash is still visible; tame blown-out white art.
-    let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).sqrt();
-    if lum < 28.0 {
-        r = r.max(60.0);
-        g = g.max(45.0);
-        b = b.max(90.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    // Near-grey or near-white covers would wash the canvas out; use the brand
+    // violet instead. Otherwise cap bright art so the gradient stays readable.
+    if max <= 1.0 {
+        return Color32::from_rgb(0x6D, 0x28, 0xD9);
+    }
+    if (max - min) / max < 0.16 {
+        return Color32::from_rgb(0x6D, 0x28, 0xD9);
+    }
+    let cap = 190.0;
+    if max > cap {
+        let k = cap / max;
+        r *= k;
+        g *= k;
+        b *= k;
+    }
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if lum < 24.0 {
+        r = r.max(58.0);
+        g = g.max(40.0);
+        b = b.max(92.0);
     }
     let boost = |v: f32| v.clamp(0.0, 255.0) as u8;
     Color32::from_rgb(boost(r), boost(g), boost(b))
@@ -115,6 +131,10 @@ pub struct Track {
     pub bit_depth: Option<u8>,
     pub sample_rate: Option<u32>,
     pub art: Option<usize>,
+    /// Where the track comes from.
+    pub source: Source,
+    /// Spotify URI (`spotify:track:…`) for synced tracks.
+    pub remote_uri: Option<String>,
 }
 
 impl Track {
@@ -157,6 +177,8 @@ impl Track {
             bit_depth: self.bit_depth,
             sample_rate: self.sample_rate,
             art: self.art,
+            source: self.source,
+            remote_uri: self.remote_uri.clone(),
         }
     }
 }
@@ -193,6 +215,8 @@ pub struct Playable {
     pub bit_depth: Option<u8>,
     pub sample_rate: Option<u32>,
     pub art: Option<usize>,
+    pub source: Source,
+    pub remote_uri: Option<String>,
 }
 
 impl Playable {
@@ -222,6 +246,9 @@ pub struct Playlist {
     pub tracks: Vec<String>,
     #[serde(default)]
     pub created: i64,
+    /// Set on mirrors of Spotify playlists; the Spotify playlist id.
+    #[serde(default)]
+    pub spotify_id: Option<String>,
 }
 
 impl Playlist {
@@ -231,6 +258,7 @@ impl Playlist {
             name: name.into(),
             tracks: Vec::new(),
             created: now_unix(),
+            spotify_id: None,
         }
     }
 }
@@ -283,6 +311,16 @@ pub struct PersistedState {
     pub liked: HashSet<String>,
     pub recent: Vec<String>,
     pub last_route: String,
+    /// Extension ids the user switched off. The bundled LRCLIB sample is
+    /// installed but off until the user asks for it.
+    #[serde(default = "default_disabled_extensions")]
+    pub extensions_disabled: HashSet<String>,
+    /// Per-extension settings (`extension id -> key -> value`).
+    #[serde(default)]
+    pub extension_settings: HashMap<String, HashMap<String, serde_json::Value>>,
+    /// Resolve Spotify tracks through a local `yt-dlp` when one is installed.
+    #[serde(default)]
+    pub ytdlp_enabled: bool,
 }
 
 impl Default for PersistedState {
@@ -296,8 +334,17 @@ impl Default for PersistedState {
             liked: HashSet::new(),
             recent: Vec::new(),
             last_route: "home".into(),
+            extensions_disabled: default_disabled_extensions(),
+            extension_settings: HashMap::new(),
+            ytdlp_enabled: false,
         }
     }
+}
+
+fn default_disabled_extensions() -> HashSet<String> {
+    let mut set = HashSet::new();
+    set.insert("app.myspoti.samples.lrclib".to_string());
+    set
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

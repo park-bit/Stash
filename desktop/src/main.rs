@@ -1,11 +1,13 @@
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 mod app;
+mod extensions;
 mod icons;
 mod library;
 mod lyrics;
 mod model;
 mod player;
+mod spotify;
 mod storage;
 mod theme;
 mod ui;

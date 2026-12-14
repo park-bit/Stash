@@ -21,20 +21,62 @@ embedded artwork, and starts building your library.
 - **Views** — Home (Daily Discover generated from your own library, album and artist rails, jump
   back in), Library (songs/liked/playlists/artists/albums), Search, album, artist, playlist,
   full-window Now Playing with an ambient colour wash from the cover.
+- **Spotify** — sign in with the web player's `sp_dc` cookie, mirror Liked Songs and playlists into
+  the library (tags, duration and cover art), keep them across restarts, and open any track in
+  Spotify. Synced playlists appear in the sidebar with a green source dot. Spotify's own audio is
+  DRM-protected, so playback stays local; optionally resolve a Spotify track from YouTube through
+  a locally installed `yt-dlp` (Settings → Playback).
+- **Extensions** — Revera's extension model: drop `manifest.json` + `main.js` into
+  `%APPDATA%\Stash\extensions`, or install a `.zip`. Extensions run in a Boa JavaScript sandbox with
+  a closed action catalogue. `lyrics.provide`, `network` (declared HTTPS hosts only) and
+  `settings.page` are hosted; the bundled LRCLIB sample supplies synced lyrics when no `.lrc`
+  exists.
 - **Lyrics** — sidecar `.lrc` (or embedded lyrics) with a word/line-synced highlight that follows
-  playback; click a line to seek.
+  playback; click a line to seek. Extension lyrics fill the gap when no local lyrics exist.
 - **Playlists** — create, rename, delete, add from any track's right-click menu, Liked Songs.
 - **Themes** — dark, light and pure black, persisted with your folders, volume and queue history in
   `%APPDATA%\Stash\state.json`.
-- **Keyboard** — `Space` play/pause, `Ctrl+→` next, `Ctrl+←` previous, `Ctrl+F` search, `Esc` back.
+- **Keyboard** — `Space` play/pause, `Ctrl+→` next, `Ctrl+←` previous, `Ctrl+F` search, `N` Now
+  Playing, `Esc` back.
+
+## Spotify sign-in
+
+1. Open <https://open.spotify.com> in a browser and sign in.
+2. DevTools → Application → Cookies → `open.spotify.com` → copy the `sp_dc` value.
+3. Settings → Spotify → paste it → **Sign in**.
+
+The cookie is stored only in `%APPDATA%\Stash\spotify.json` and is used only to mint the short-lived
+web token that reads your library. Liked Songs and playlists are a mirror: liking a track in Stash
+does not write back to Spotify. Spotify audio is DRM-protected and is not extracted.
+
+## Extensions
+
+An extension is a folder with `manifest.json` and `main.js` (the Revera format). The host exposes:
+
+```js
+myspoti.log(message)
+myspoti.query({ key: value })        // URL query string
+myspoti.settings.get(key)            // declared settings
+myspoti.settings.set(key, value)
+myspoti.http.get(url, { timeout })   // declared hosts only, HTTPS only
+myspoti.provide('lyrics', (track) => ({ provider, lines, plain }))
+```
+
+`main.js` has no DOM, filesystem, clock or browser APIs. See `extensions/lrclib/` for the bundled
+sample and `%APPDATA%\Stash\extensions` for installed ones.
+
+## Credits
+
+The Spotify sign-in flow, Web Player GraphQL operations and extension catalogue follow
+[Myspoti](https://github.com/kota-zo/myspoti) and its Revera fork (GPL-3.0). The bundled LRCLIB
+sample is ported from Revera's `docs/extensions/samples/lrclib-lyrics` (GPL-3.0). Stash Desktop is
+GPL-3.0-or-later, like both.
 
 ## What's intentionally not here
 
-The Android app's Spotify and YouTube Music sync use private, signed-in web sessions, reverse
-engineering and a lossless relay. Those are service integrations, not UI, and they do not belong in
-a fresh desktop port. The domain model keeps the same source vocabulary (`Local`, `Spotify`,
-`YouTube`, `Qobuz`) so an importer can be added without reshaping the library. Casting, the
-lossless relay and Listen Together are also Android-side.
+Spotify DRM audio extraction, YouTube Music sign-in, the Android lossless relay, casting and Listen
+Together stay Android-side. The domain model keeps the same source vocabulary (`Local`, `Spotify`,
+`YouTube`, `Qobuz`) so another importer can be added without reshaping the library.
 
 ## Architecture
 
@@ -44,7 +86,9 @@ lossless relay and Listen Together are also Android-side.
 | `src/app.rs` | shell, navigation, sidebar, docked player, menus, persistence |
 | `src/model.rs` | tracks, albums, artists, playlists, persisted state |
 | `src/library.rs` | folder scan, lofty tags, artwork decode, grouping |
-| `src/player.rs` | rodio/symphonia thread, queue, shuffle/repeat, seek |
+| `src/spotify.rs` | `sp_dc` sign-in, Web Player GraphQL library sync, cover cache |
+| `src/extensions.rs` | extension manifests, zip install, Boa sandbox, lyrics host |
+| `src/player.rs` | rodio/symphonia thread, queue, shuffle/repeat, seek, yt-dlp bridge |
 | `src/lyrics.rs` | LRC parsing and embedded lyrics |
 | `src/theme.rs` | Stash tokens, fonts, palette, ambient glow |
 | `src/icons.rs` | hand-painted vector icons (no icon font) |
@@ -55,8 +99,9 @@ Design tokens mirror `core/ui` on Android: canvas `#06060C`, violet `#8B5CF6`, c
 
 ## Build requirements
 
-- Rust 1.80+ (MSVC toolchain recommended on Windows)
+- Rust 1.82+ (MSVC toolchain recommended on Windows)
 - No Node, no SDK, no external runtime. The release build is a single `Stash.exe`.
+- Optional: `yt-dlp` on `PATH` for the experimental Spotify→YouTube playback bridge.
 
 GitHub Actions builds and tests it on `windows-latest`; tagged `desktop-v*` builds publish a
 release with `Stash.exe`.

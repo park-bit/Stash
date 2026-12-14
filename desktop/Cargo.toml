@@ -2,17 +2,19 @@
 name = "stash-desktop"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.82"
 description = "Stash for Windows — your music library, on your desktop"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/park-bit/Stash"
 
 [dependencies]
+boa_engine = "0.20"
 crossbeam-channel = "0.5"
 dirs = "5"
 eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 lofty = "0.21"
+percent-encoding = "2"
 rfd = "0.15"
 rodio = { version = "0.19", default-features = false, features = [
     "symphonia-aac",
@@ -25,7 +27,9 @@ rodio = { version = "0.19", default-features = false, features = [
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 symphonia = { version = "0.5", default-features = false, features = ["alac"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip", "json"] }
 walkdir = "2.5"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = 2

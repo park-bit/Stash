@@ -319,6 +319,8 @@ fn read_track(path: &Path) -> (Track, Option<Vec<u8>>) {
         bit_depth: None,
         sample_rate: None,
         art: None,
+        source: crate::model::Source::Local,
+        remote_uri: None,
     };
 
     let mut art_bytes = None;
