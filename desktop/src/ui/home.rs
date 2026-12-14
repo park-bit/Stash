@@ -483,17 +483,17 @@ impl StashApp {
             (
                 Icon::Heart,
                 "Liked Songs",
-                "Heart anything you love. It collects into one playlist.",
+                "Heart anything you love and it collects into one playlist.",
             ),
             (
                 Icon::Music,
                 "Synced lyrics",
-                "Drop a matching .lrc next to a track and the words follow the music.",
+                "Drop a matching .lrc next to a track and the words follow.",
             ),
             (
                 Icon::Shield,
                 "Yours to keep",
-                "Files stay on this PC. Spotify is a read-only mirror; extensions run sandboxed.",
+                "Files stay here. Spotify is a read-only mirror; extensions run sandboxed.",
             ),
         ];
         ui.horizontal(|ui| {
@@ -521,11 +521,15 @@ impl StashApp {
                     display(15.0),
                     p.text,
                 );
-                painter.text(
-                    Pos2::new(rect.left() + 18.0, rect.top() + 76.0),
-                    Align2::LEFT_TOP,
-                    components::ellipsize(text, card_w - 36.0, 11.5),
+                let galley = painter.layout(
+                    text.to_string(),
                     body(11.5),
+                    p.text_secondary,
+                    card_w - 36.0,
+                );
+                painter.galley(
+                    Pos2::new(rect.left() + 18.0, rect.top() + 76.0),
+                    galley,
                     p.text_secondary,
                 );
             }
