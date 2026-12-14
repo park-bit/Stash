@@ -1,0 +1,9 @@
+pub mod album_view;
+pub mod artist_view;
+pub mod components;
+pub mod home;
+pub mod library_view;
+pub mod now_playing;
+pub mod playlist_view;
+pub mod search_view;
+pub mod settings_view;

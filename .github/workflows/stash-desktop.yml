@@ -1,0 +1,73 @@
+name: Stash Desktop (Windows)
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [master]
+    paths:
+      - "desktop/**"
+      - ".github/workflows/stash-desktop.yml"
+    tags:
+      - "desktop-v*"
+  pull_request:
+    paths:
+      - "desktop/**"
+      - ".github/workflows/stash-desktop.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stash-desktop-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  build:
+    name: Build Windows app
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop -> target
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Stage artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/stash-desktop.exe dist/Stash.exe
+          Copy-Item ../LICENSE dist/LICENSE.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Stash-Windows-x64
+          path: |
+            desktop/dist/Stash.exe
+            desktop/dist/LICENSE.txt
+          if-no-files-found: error
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Stash Desktop ${{ github.ref_name }}
+          files: |
+            desktop/dist/Stash.exe
+            desktop/dist/LICENSE.txt
+          generate_release_notes: true

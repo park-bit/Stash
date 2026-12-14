@@ -114,6 +114,21 @@ Dark, light and pure black themes. Everything optional is off until you turn it 
 
 You need Android 8.0 or newer, and a Spotify and/or YouTube Music account.
 
+---
+
+## Stash for Windows (Rust port)
+
+This fork also contains **[Stash Desktop](desktop/README.md)** — a native Rust/egui port for
+Windows with a local library, lossless-aware playback, synced lyrics and the same design language.
+
+```powershell
+cd desktop
+cargo run --release
+```
+
+A `desktop-v*` tag builds `Stash.exe` through GitHub Actions.
+
+
 <details>
 <summary><b>Build it yourself</b></summary>
 
